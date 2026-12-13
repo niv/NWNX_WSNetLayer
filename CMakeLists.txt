@@ -9,6 +9,11 @@ if (libwebsockets_FOUND)
         MessageReader.cpp
         MessageWire.cpp
     )
-    target_link_libraries(WSNetLayer websockets)
+    # Debian's `websockets` target is the non-PIC static archive; a plugin .so needs the shared one.
+    if (TARGET websockets_shared)
+        target_link_libraries(WSNetLayer websockets_shared)
+    else()
+        target_link_libraries(WSNetLayer websockets)
+    endif()
     target_include_directories(WSNetLayer PUBLIC ${LIBWEBSOCKETS_INCLUDE_DIRS})
 endif()
