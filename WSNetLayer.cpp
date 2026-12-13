@@ -74,6 +74,7 @@ struct InboundMsg
 {
     uint32_t wsConnId;
     std::vector<uint8_t> data;
+    bool fromPlayer; // the connection was a logged-in player when this arrived
 };
 
 //
@@ -308,20 +309,14 @@ static int ws_callback(lws* wsi, enum lws_callback_reasons reason, void* user, v
 
             std::lock_guard<std::mutex> lock(g_mtx);
 
-            if (data->playerId == Constants::PLAYERID_INVALIDID)
-            {
-                // Only allow pre-window messages until the player has authenticated and been
-                // admitted into the game. The base game should do this too (no player ID), but a
-                // sanity check can't hurt.
-                if (payload[0] != 'B')
-                {
-                    return 0;
-                }
-            }
+            // Window messages from a connection that isn't a player yet are dropped in MainLoop, not
+            // here: the game thread admits the player (SetPlayerConnected) after queueing BNVR, so a
+            // client that answers BNVR at once would otherwise race it and lose its first message.
 
             InboundMsg msg;
             msg.wsConnId = data->wsConnId;
             msg.data = std::move(payload);
+            msg.fromPlayer = data->playerId != Constants::PLAYERID_INVALIDID;
             g_inboundQueue.push_back(std::move(msg));
             return 0;
         }
@@ -388,9 +383,10 @@ static int ws_callback(lws* wsi, enum lws_callback_reasons reason, void* user, v
                 LOG_INFO("Closing WS connection with connId 0x%x: %s", connId,
                     data->closeReason.c_str());
 
-                // Only queue a game-level disconnect if the player was authenticated.
-                // Connections rejected during GN or BN handshake have no player to disconnect.
-                if (data->playerId != Constants::PLAYERID_INVALIDID)
+                // Also before SetPlayerConnected: a socket that closes during BNCS/BNVS leaves a login
+                // slot holding its CD key (CD_KEY_IN_USE for that key from then on). MainLoop skips
+                // connections that never got a slot.
+                if (data->gnhi_complete)
                     g_disconnectWsConnId.emplace_back(connId);
 
                 ClearWsiForWsConnId(connId);
@@ -701,6 +697,17 @@ static BOOL CServerExoAppInternal_MainLoop_Hook(CServerExoAppInternal* pApp)
     {
         if (msg.data[0] == 'p')
         {
+            if (!msg.fromPlayer)
+            {
+                std::lock_guard<std::mutex> lock(g_mtx);
+                auto* wsi = GetWsiForWsConnId(msg.wsConnId);
+                auto* d = wsi ? reinterpret_cast<WSConnUserData*>(lws_wsi_user(wsi)) : nullptr;
+                if (!d || d->playerId == Constants::PLAYERID_INVALIDID)
+                {
+                    LOG_DEBUG("Dropping window message from connId 0x%x: not a player.", msg.wsConnId);
+                    continue;
+                }
+            }
             uint32_t nSlidingWindow = ~0u;
             ni->ConnectionIdToSlidingWindow(CNetConnectionId(msg.wsConnId), &nSlidingWindow);
             ASSERT(nSlidingWindow != ~0u);
@@ -967,8 +974,8 @@ NWNX_EXPORT int IsWSClient(ArgumentStack&& args)
     for (uint32_t i = 0; i < MAX_WS_CONN_IDS; ++i)
     {
         lws* wsi = GetWsiForWsConnId(i + WS_CONN_START_ID);
-        auto* d = reinterpret_cast<WSConnUserData*>(lws_wsi_user(wsi));
-        if (d->playerId == playerId)
+        auto* d = wsi ? reinterpret_cast<WSConnUserData*>(lws_wsi_user(wsi)) : nullptr;
+        if (d && d->playerId == playerId)
             return 1;
     }
     return 0;
